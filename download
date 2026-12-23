@@ -1,0 +1,15 @@
+# 個人資料備份與金鑰，切勿提交
+mingpan-backup*.json
+*.local.json
+.env
+.env.*
+
+# 作業系統與編輯器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 相依與建置產物（本專案無建置步驟，僅防誤加）
+node_modules/
+dist/
