@@ -84,3 +84,8 @@ dialog form{display:flex;flex-direction:column;gap:12px}
   .pillar .gz{font-size:1.45rem}
   .app-header h1{font-size:1.4rem}
 }
+.table-wrap{overflow-x:auto}
+.table-wrap table{min-width:560px}
+tr.current-row{background:var(--surface2)}
+.verify-row{border-bottom:1px solid var(--border);padding:8px 0;display:flex;flex-direction:column;gap:6px}
+.verify-row select{width:auto}

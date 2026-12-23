@@ -723,16 +723,217 @@ function computeHumanDesign(input) {
 }
 
 /* ============ 去宿命化範本解讀 ============ */
-function fiveDimension(systemName, facts, angles) {
-  // angles: {career, relation, finance, health, growth} 各一句與盤面連結的觀察
+function fiveDimension(systemName, facts, angles, basis) {
+  // angles: {career, relation, finance, health, growth}；basis 同鍵，標明每段依據的實際盤面元素
+  basis = basis || {};
+  function line(label, text, key) {
+    return label + text + (basis[key] ? '\n　依據：' + basis[key] : '');
+  }
   return '【' + systemName + '解讀】\n' +
     '盤面重點：' + facts + '\n' +
     '先說前提：命盤像出廠設定與天氣預報，指出的是傾向與節奏，不是判決；同樣的設定，活法不同，結果就不同。\n\n' +
-    '一、事業：' + angles.career + '\n' +
-    '二、關係：' + angles.relation + '\n' +
-    '三、財務：' + angles.finance + '\n' +
-    '四、健康節奏：' + angles.health + '\n' +
-    '五、成長課題：' + angles.growth;
+    line('一、事業：', angles.career, 'career') + '\n' +
+    line('二、關係：', angles.relation, 'relation') + '\n' +
+    line('三、財務：', angles.finance, 'finance') + '\n' +
+    line('四、健康節奏：', angles.health, 'health') + '\n' +
+    line('五、成長課題：', angles.growth, 'growth');
+}
+
+/* ============ 真太陽時校正 ============ */
+/* 均時差（分鐘，真太陽時 − 平太陽時）NOAA 近似公式 */
+function equationOfTimeMinutes(year, month, day) {
+  var start = Date.UTC(year, 0, 0);
+  var dayOfYear = Math.round((Date.UTC(year, month - 1, day) - start) / 86400000);
+  var B = 360 / 365 * (dayOfYear - 81) * RAD;
+  return 9.87 * Math.sin(2 * B) - 7.53 * Math.cos(B) - 1.5 * Math.sin(B);
+}
+/* 以台北標準經線 120°E 為基準：校正分鐘 = 4×(經度−120) + 均時差 */
+function trueSolarCorrection(input) {
+  if (!input || !input.useTrueSolar) return { enabled:false, applied:false };
+  if (input.unknownHour) return { enabled:true, applied:false,
+    warning:'時辰不詳，無法做真太陽時校正，已以中午近似排盤。' };
+  if (input.lon == null || isNaN(Number(input.lon))) return { enabled:true, applied:false,
+    warning:'已開啟真太陽時校正，但尚未填出生地經度；請先選預設城市或手動填經度，再重新排盤。' };
+  var lon = Number(input.lon);
+  var longitudeMinutes = 4 * (lon - 120);
+  var eotMinutes = equationOfTimeMinutes(input.year, input.month, input.day);
+  var total = longitudeMinutes + eotMinutes;
+  var before = new Date(Date.UTC(input.year, input.month - 1, input.day, input.hour || 0, input.minute || 0));
+  var after = new Date(before.getTime() + Math.round(total) * 60000);
+  function fmt(dt) {
+    return dt.getUTCFullYear() + '/' + pad(dt.getUTCMonth() + 1) + '/' + pad(dt.getUTCDate()) +
+      ' ' + pad(dt.getUTCHours()) + ':' + pad(dt.getUTCMinutes());
+  }
+  return { enabled:true, applied:true, longitude:lon,
+    longitudeMinutes:longitudeMinutes, eotMinutes:eotMinutes,
+    correctionMinutes:Math.round(total), beforeText:fmt(before), afterText:fmt(after),
+    corrected:{ year:after.getUTCFullYear(), month:after.getUTCMonth() + 1, day:after.getUTCDate(),
+      hour:after.getUTCHours(), minute:after.getUTCMinutes() } };
+}
+function applyTrueSolar(input) {
+  var info = trueSolarCorrection(input);
+  if (!info.applied) return { input:input, info:info };
+  var corrected = {};
+  Object.keys(input).forEach(function (k) { corrected[k] = input[k]; });
+  Object.keys(info.corrected).forEach(function (k) { corrected[k] = info.corrected[k]; });
+  return { input:corrected, info:info };
+}
+function trueSolarHTML(info) {
+  if (!info || !info.enabled) return '';
+  if (!info.applied) return '<p class="warn">' + esc(info.warning || '') + '</p>';
+  return '<p class="hint">真太陽時校正：鐘錶時間 ' + esc(info.beforeText) + ' → 真太陽時 ' +
+    esc(info.afterText) + '（' + (info.correctionMinutes >= 0 ? '+' : '') + info.correctionMinutes +
+    ' 分鐘；經度差 ' + (info.longitudeMinutes >= 0 ? '+' : '') + info.longitudeMinutes.toFixed(1) +
+    ' 分，均時差 ' + (info.eotMinutes >= 0 ? '+' : '') + info.eotMinutes.toFixed(1) +
+    ' 分），以下以校正後時間排盤。</p>';
+}
+function shiftInputHours(input, deltaHours) {
+  var dt = new Date(Date.UTC(input.year, input.month - 1, input.day,
+    (input.unknownHour ? 12 : input.hour) + deltaHours, input.unknownHour ? 0 : (input.minute || 0)));
+  var out = {};
+  Object.keys(input).forEach(function (k) { out[k] = input[k]; });
+  out.year = dt.getUTCFullYear(); out.month = dt.getUTCMonth() + 1; out.day = dt.getUTCDate();
+  out.hour = dt.getUTCHours(); out.minute = dt.getUTCMinutes(); out.unknownHour = false;
+  return out;
+}
+function hourBranchName(hour) { return BRANCHES[mod(Math.floor((hour + 1) / 2), 12)] + '時'; }
+
+/* ============ ICS 行事曆匯出 ============ */
+function icsEscape(text) {
+  return String(text == null ? '' : text).replace(/\\/g, '\\\\').replace(/;/g, '\\;')
+    .replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+}
+function icsDate(y, m, d) { return '' + y + pad(m) + pad(d); }
+function buildICS(events, calName) {
+  var stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  var lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//mingpan-open//ZH-TW//',
+    'CALSCALE:GREGORIAN', 'X-WR-CALNAME:' + icsEscape(calName || '命盤流年流月')];
+  (events || []).forEach(function (ev, i) {
+    var end = new Date(Date.UTC(ev.year, ev.month - 1, ev.day) + 86400000);
+    lines.push('BEGIN:VEVENT',
+      'UID:' + (ev.uid || ('mingpan-' + i + '-' + icsDate(ev.year, ev.month, ev.day))) + '@mingpan-open',
+      'DTSTAMP:' + stamp,
+      'DTSTART;VALUE=DATE:' + icsDate(ev.year, ev.month, ev.day),
+      'DTEND;VALUE=DATE:' + icsDate(end.getUTCFullYear(), end.getUTCMonth() + 1, end.getUTCDate()),
+      'SUMMARY:' + icsEscape(ev.summary),
+      'DESCRIPTION:' + icsEscape(ev.description || ''),
+      'BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:-P1D',
+      'DESCRIPTION:' + icsEscape('明天：' + ev.summary), 'END:VALARM', 'END:VEVENT');
+  });
+  lines.push('END:VCALENDAR');
+  return lines.join('\r\n') + '\r\n';
+}
+function downloadICS(filename, events, calName) {
+  var blob = new Blob([buildICS(events, calName)], { type:'text/calendar;charset=utf-8' });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+/* 八字流年（立春約 2/4）與流月（節氣約略日期）事件 */
+var SOLAR_TERM_APPROX = [ // [月, 日, 月支index, 名稱]
+  [2,4,2,'立春'],[3,6,3,'驚蟄'],[4,5,4,'清明'],[5,6,5,'立夏'],[6,6,6,'芒種'],[7,7,7,'小暑'],
+  [8,8,8,'立秋'],[9,8,9,'白露'],[10,8,10,'寒露'],[11,7,11,'立冬'],[12,7,0,'大雪'],[1,6,1,'小寒']
+];
+function baziFortuneEvents(input, r) {
+  var events = [];
+  r.liunian.forEach(function (l) {
+    events.push({ uid:'bazi-liunian-' + l.year, year:l.year, month:2, day:4,
+      summary:'八字流年 ' + l.year + ' ' + l.gz + '（' + tenGod(r.dayStem, stemOf(l.gz)) + '）',
+      description:'日主' + r.dayStem + r.dayEl + '，流年天干為' + tenGod(r.dayStem, stemOf(l.gz)) +
+        '。流年以立春（約 2 月 4 日）為界，此為約略日期；命盤是節奏提醒，不是判決。' });
+  });
+  var today = new Date(); today.setHours(0,0,0,0);
+  var added = 0;
+  for (var y = today.getFullYear(); added < 12 && y < today.getFullYear() + 3; y++) {
+    SOLAR_TERM_APPROX.forEach(function (t) {
+      if (added >= 12) return;
+      var date = new Date(y, t[0] - 1, t[1]);
+      if (date < today) return;
+      var effYear = (t[0] === 1) ? y - 1 : y;
+      var yearStemIdx = mod(effYear - 4, 10);
+      var mStem = monthStem(yearStemIdx, t[2]);
+      var mgz = STEMS[mStem] + BRANCHES[t[2]];
+      events.push({ uid:'bazi-liuyue-' + y + '-' + t[0], year:y, month:t[0], day:t[1],
+        summary:'八字流月 ' + mgz + '（' + t[3] + '起）',
+        description:'日主' + r.dayStem + r.dayEl + '，流月天干為' + tenGod(r.dayStem, STEMS[mStem]) +
+          '。節氣日期為約略值，交接時刻請以曆書為準。' });
+      added++;
+    });
+  }
+  return events;
+}
+/* 紫微流年（農曆新年）與流月（農曆每月初一）事件，流月命宮為簡化順行 */
+function ziweiFortuneEvents(input, r) {
+  var events = [];
+  var nowY = new Date().getFullYear();
+  var table = sihuaTable(r.school);
+  for (var y = nowY; y < nowY + 10; y++) {
+    var cny = lunarToSolar(y, 1, 1, false);
+    if (!cny) continue;
+    var stem = STEMS[mod(y - 4, 10)], branch = BRANCHES[mod(y - 4, 12)];
+    var palace = r.palaces[mod(y - 4, 12)].name;
+    events.push({ uid:'ziwei-liunian-' + y, year:cny.year, month:cny.month, day:cny.day,
+      summary:'紫微流年 ' + y + ' ' + stem + branch + '（流年命宮在' + palace + '）',
+      description:'流派：' + (SCHOOL_NAMES[r.school] || r.school) + '；流年四化：' +
+        table[stem].map(function (s, i) { return s + SIHUA_NAMES[i]; }).join('、') +
+        '。命盤是節奏提醒，不是判決。' });
+  }
+  var today = new Date(); today.setHours(0,0,0,0);
+  var added = 0;
+  for (var ly = nowY - 1; added < 12 && ly < nowY + 3; ly++) {
+    for (var lm = 1; lm <= 12 && added < 12; lm++) {
+      var first = lunarToSolar(ly, lm, 1, false);
+      if (!first) continue;
+      var date = new Date(first.year, first.month - 1, first.day);
+      if (date < today) continue;
+      var branchIdx = mod(ly - 4 + (lm - 1), 12);
+      events.push({ uid:'ziwei-liuyue-' + ly + '-' + lm, year:first.year, month:first.month, day:first.day,
+        summary:'紫微流月 ' + ly + ' 年' + LUNAR_MONTH_NAMES[lm - 1] + '（流月命宮約在' + r.palaces[branchIdx].name + '）',
+        description:'流月命宮以流年命宮起正月順行簡化推算，僅供節奏參考。' });
+      added++;
+    }
+  }
+  return events;
+}
+
+/* ============ 驗證記錄統計 ============ */
+var VERIFY_TAGS = ['應驗','部分應驗','未應驗'];
+var VERIFY_CATEGORIES = ['事業','關係','財務','健康','其他'];
+function verificationStats(records) {
+  function bucket() { return { total:0, hit:0, partial:0, miss:0 }; }
+  function add(map, key, tag) {
+    var b = map[key] = map[key] || bucket();
+    b.total++;
+    if (tag === '應驗') b.hit++; else if (tag === '部分應驗') b.partial++; else b.miss++;
+  }
+  var bySchool = {}, byCategory = {}, overall = bucket();
+  (records || []).forEach(function (rec) {
+    (rec.verifyLog || []).forEach(function (v) {
+      if (VERIFY_TAGS.indexOf(v.tag) < 0) return;
+      add(bySchool, v.school || rec.school || '未註明流派', v.tag);
+      add(byCategory, v.category || '未分類', v.tag);
+      overall.total++;
+      if (v.tag === '應驗') overall.hit++;
+      else if (v.tag === '部分應驗') overall.partial++;
+      else overall.miss++;
+    });
+  });
+  function rate(b) { return b.total ? Math.round((b.hit + b.partial * 0.5) / b.total * 100) : null; }
+  return { bySchool:bySchool, byCategory:byCategory, overall:overall, rate:rate };
+}
+function normalizeStore() {
+  store.profiles.forEach(function (p) { if (p.useTrueSolar == null) p.useTrueSolar = false; });
+  Object.keys(store.records || {}).forEach(function (sys) {
+    (store.records[sys] || []).forEach(function (rec) {
+      (rec.verifyLog || []).forEach(function (v) {
+        if (v.tag == null) v.tag = '';
+        if (v.category == null) v.category = '';
+        if (v.school == null) v.school = rec.school || '';
+      });
+    });
+  });
 }
 var EL_ANGLE = {
   '木':'成長與擴張的動能強，適合學習新技能、經營長期計畫；留意不要同時開太多戰線',
@@ -755,6 +956,7 @@ function loadStore() {
         store.records = parsed.records && typeof parsed.records === 'object' ? parsed.records : {};
         store.analyses = Array.isArray(parsed.analyses) ? parsed.analyses : [];
         store.settings = parsed.settings || store.settings;
+        normalizeStore();
       }
     }
   } catch (e) { /* localStorage 不可用時以記憶體運作 */ }
@@ -766,6 +968,11 @@ function addRecord(system, title, summary, detail) {
   var list = store.records[system] = store.records[system] || [];
   var rec = { id: uid(), title: title, summary: summary, detail: detail || '',
     note: '', createdAt: new Date().toISOString() };
+  if (system === 'bazi' || system === 'ziwei') {
+    extra += '<label>真太陽時校正<select data-field="useTrueSolar">' +
+      '<option value=""' + (!draft.useTrueSolar?' selected':'') + '>關閉（用鐘錶時間）</option>' +
+      '<option value="1"' + (draft.useTrueSolar?' selected':'') + '>開啟（依經度＋均時差）</option></select></label>';
+  }
   if (system === 'ziwei') { rec.myComment = ''; rec.verifyLog = []; rec.bookSource = ''; }
   list.unshift(rec);
   if (list.length > 200) list.length = 200;
@@ -779,7 +986,7 @@ var state = {
   drafts: {},        // 每個系統的表單草稿，切換頁籤保留
   results: {},       // 每個系統最近一次排盤結果 HTML 與解讀
   profileFilter: { keyword:'', completeness:'all', duplicatesOnly:false, sort:'created' },
-  compare: { singleId:'', aId:'', bId:'', relation:'伴侶' }
+  compare: { singleId:'', aId:'', bId:'', relation:'伴侶', timelineYears:10 }
 };
 var hasDOM = typeof document !== 'undefined';
 function $(sel, root) { return (root || document).querySelector(sel); }
@@ -788,7 +995,7 @@ function $all(sel, root) { return Array.prototype.slice.call((root || document).
 function defaultDraft() {
   return { profileId:'', name:'', gender:'male', calendar:'solar',
     year:'', month:'', day:'', hour:'12', minute:'0', unknownHour:false,
-    ziDayChange:'23', school:'tongxing', place:'', lat:'', lon:'', englishName:'' };
+    ziDayChange:'23', school:'tongxing', place:'', lat:'', lon:'', englishName:'', useTrueSolar:false };
 }
 function draftOf(system) {
   if (!state.drafts[system]) state.drafts[system] = defaultDraft();
@@ -804,7 +1011,7 @@ function applyProfileToDraft(draft, p) {
   draft.hour = p.hour != null ? p.hour : 12; draft.minute = p.minute || 0;
   draft.unknownHour = !!p.unknownHour; draft.place = p.place || '';
   draft.lat = p.lat != null ? p.lat : ''; draft.lon = p.lon != null ? p.lon : '';
-  draft.englishName = p.englishName || '';
+  draft.englishName = p.englishName || ''; draft.useTrueSolar = !!p.useTrueSolar;
 }
 /* 表單草稿 → 計算輸入；回傳 {input} 或 {error} */
 function draftToInput(draft) {
@@ -833,7 +1040,7 @@ function draftToInput(draft) {
     place: draft.place || '',
     lat: draft.lat === '' || draft.lat == null ? null : Number(draft.lat),
     lon: draft.lon === '' || draft.lon == null ? null : Number(draft.lon),
-    englishName: draft.englishName || '', name: draft.name || ''
+    englishName: draft.englishName || '', name: draft.name || '', useTrueSolar: !!draft.useTrueSolar
   }};
 }
 function birthFormHTML(system, opts) {
@@ -853,7 +1060,7 @@ function birthFormHTML(system, opts) {
       '<option value="00"' + (draft.ziDayChange==='00'?' selected':'') + '>00:00 換日</option></select></label>';
   }
   if (system === 'ziwei') {
-    extra = '<label>流派<select data-field="school">' +
+    extra += '<label>流派<select data-field="school">' +
       [['tongxing','通行版（三合派）'],['feixing','飛星派（庚干天府化科）'],
        ['zhongzhou','中州派（庚干太陰化科）'],['qintian','欽天門・河洛（來因宮標示）']]
       .map(function (s) {
@@ -907,7 +1114,7 @@ function bindBirthForm(system, onCompute) {
         if (city) { draft.place = city[0]; draft.lat = city[1]; draft.lon = city[2]; renderPanel(); }
         return;
       }
-      draft[field] = field === 'unknownHour' ? !!el.value : el.value;
+      draft[field] = (field === 'unknownHour' || field === 'useTrueSolar') ? !!el.value : el.value;
     });
     el.addEventListener('input', function () {
       var field = el.getAttribute('data-field');
@@ -919,8 +1126,18 @@ function bindBirthForm(system, onCompute) {
     var parsed = draftToInput(draft);
     var errEl = $('[data-role="form-error"]', panel);
     if (parsed.error) { if (errEl) errEl.textContent = parsed.error; return; }
+    if ((system === 'bazi' || system === 'ziwei') && parsed.input.useTrueSolar) {
+      var applied = applyTrueSolar(parsed.input);
+      if (!applied.info.applied && applied.info.warning && !parsed.input.unknownHour) {
+        if (errEl) errEl.textContent = applied.info.warning;
+        return;
+      }
+      if (errEl) errEl.textContent = '';
+      onCompute(applied.input, applied.info);
+      return;
+    }
     if (errEl) errEl.textContent = '';
-    onCompute(parsed.input);
+    onCompute(parsed.input, null);
   });
   var saveBtn = $('[data-action="save-profile"]', panel);
   if (saveBtn) saveBtn.addEventListener('click', function () {
@@ -932,7 +1149,7 @@ function bindBirthForm(system, onCompute) {
       year: input.year, month: input.month, day: input.day,
       hour: input.hour, minute: input.minute, unknownHour: input.unknownHour,
       place: input.place, lat: input.lat, lon: input.lon,
-      englishName: input.englishName, note: '', createdAt: new Date().toISOString() };
+      englishName: input.englishName, useTrueSolar: !!input.useTrueSolar, note: '', createdAt: new Date().toISOString() };
     store.profiles.unshift(profile); saveStore();
     draft.profileId = profile.id;
     renderPanel();
@@ -965,6 +1182,26 @@ function copyText(text) {
       function () { prompt('複製失敗，請手動複製：', text); });
   } else prompt('請手動複製：', text);
 }
+function verificationStatsHTML() {
+  var stats = verificationStats(store.records.ziwei || []);
+  function rows(map) {
+    var keys = Object.keys(map);
+    if (!keys.length) return '<tr><td colspan="5" class="hint">尚無已標記的驗證記錄</td></tr>';
+    return keys.map(function (k) {
+      var b = map[k];
+      return '<tr><td>' + esc(k) + '</td><td>' + b.total + '</td><td>' + b.hit + '</td><td>' +
+        b.partial + '</td><td>' + b.miss + '</td><td>' + stats.rate(b) + '%</td></tr>';
+    }).join('');
+  }
+  return '<div class="card"><h2>驗證記錄統計</h2>' +
+    '<p class="hint">命中率 =（應驗 + 部分應驗×0.5）÷ 已標記筆數。舊記錄可在下方補標籤與類別。</p>' +
+    '<p>已標記 ' + stats.overall.total + ' 筆，整體命中率 ' +
+    (stats.rate(stats.overall) == null ? '—' : stats.rate(stats.overall) + '%') + '</p>' +
+    '<div class="table-wrap"><table><tr><th>流派</th><th>筆數</th><th>應驗</th><th>部分</th><th>未應驗</th><th>命中率</th></tr>' +
+    rows(stats.bySchool) + '</table></div>' +
+    '<div class="table-wrap"><table><tr><th>預測類別</th><th>筆數</th><th>應驗</th><th>部分</th><th>未應驗</th><th>命中率</th></tr>' +
+    rows(stats.byCategory) + '</table></div></div>';
+}
 function recordsHTML(system) {
   var list = store.records[system] || [];
   if (!list.length) return '<div class="card"><h2>紀錄</h2><p class="hint">尚無紀錄。排盤後會自動存到這裡（只存在本機瀏覽器）。</p></div>';
@@ -975,10 +1212,26 @@ function recordsHTML(system) {
         extra = '<label>我的評論<textarea data-rec-field="myComment" data-id="' + rec.id + '">' + esc(rec.myComment || '') + '</textarea></label>' +
           '<label>書籍出處<input data-rec-field="bookSource" data-id="' + rec.id + '" value="' + esc(rec.bookSource || '') + '"></label>' +
           '<div><span class="hint">驗證記錄（附日期追加，不覆寫）：</span>' +
-          (rec.verifyLog || []).map(function (v) {
-            return '<div class="hint">' + esc(v.date) + '：' + esc(v.text) + '</div>';
+          (rec.verifyLog || []).map(function (v, vi) {
+            return '<div class="verify-row"><span>' + esc(v.date) + '：' + esc(v.text) + '</span>' +
+              (v.tag ? ' <span class="badge on">' + esc(v.tag) + '</span>' : ' <span class="badge">未標記</span>') +
+              (v.category ? ' <span class="badge">' + esc(v.category) + '</span>' : '') +
+              '<span class="row"><select data-verify-tag="' + rec.id + ':' + vi + '">' +
+              '<option value="">標籤</option>' + VERIFY_TAGS.map(function (t) {
+                return '<option' + (v.tag === t ? ' selected' : '') + '>' + t + '</option>';
+              }).join('') + '</select>' +
+              '<select data-verify-category="' + rec.id + ':' + vi + '">' +
+              '<option value="">類別</option>' + VERIFY_CATEGORIES.map(function (t) {
+                return '<option' + (v.category === t ? ' selected' : '') + '>' + t + '</option>';
+              }).join('') + '</select>' +
+              '<button type="button" class="btn btn-sm" data-action="tag-verify" data-id="' + rec.id +
+              '" data-index="' + vi + '">儲存標籤</button></span></div>';
           }).join('') +
           '<div class="row"><input data-verify-input="' + rec.id + '" placeholder="新增一筆驗證記錄">' +
+          '<select data-verify-new-tag="' + rec.id + '"><option value="">標籤（選填）</option>' +
+          VERIFY_TAGS.map(function (t) { return '<option>' + t + '</option>'; }).join('') + '</select>' +
+          '<select data-verify-new-category="' + rec.id + '"><option value="">類別（選填）</option>' +
+          VERIFY_CATEGORIES.map(function (t) { return '<option>' + t + '</option>'; }).join('') + '</select>' +
           '<button type="button" class="btn btn-sm" data-action="add-verify" data-id="' + rec.id + '">追加</button></div></div>';
       }
       return '<div class="record"><h4>' + esc(rec.title) + '</h4>' +
@@ -1020,7 +1273,24 @@ function bindRecords(system) {
       var rec = (store.records[system] || []).filter(function (r) { return r.id === id; })[0];
       if (!rec) return;
       rec.verifyLog = rec.verifyLog || [];
-      rec.verifyLog.push({ date: new Date().toISOString().slice(0,10), text: input.value.trim() });
+      var tagEl = $('[data-verify-new-tag="' + id + '"]', panel);
+      var catEl = $('[data-verify-new-category="' + id + '"]', panel);
+      rec.verifyLog.push({ date: new Date().toISOString().slice(0,10), text: input.value.trim(),
+        tag: tagEl ? tagEl.value : '', category: catEl ? catEl.value : '',
+        school: rec.school || '' });
+      saveStore(); renderPanel();
+    });
+  });
+  $all('[data-action="tag-verify"]', panel).forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var id = btn.getAttribute('data-id'), vi = Number(btn.getAttribute('data-index'));
+      var rec = (store.records[system] || []).filter(function (r) { return r.id === id; })[0];
+      if (!rec || !rec.verifyLog || !rec.verifyLog[vi]) return;
+      var tagEl = $('[data-verify-tag="' + id + ':' + vi + '"]', panel);
+      var catEl = $('[data-verify-category="' + id + ':' + vi + '"]', panel);
+      rec.verifyLog[vi].tag = tagEl ? tagEl.value : '';
+      rec.verifyLog[vi].category = catEl ? catEl.value : '';
+      if (!rec.verifyLog[vi].school) rec.verifyLog[vi].school = rec.school || '';
       saveStore(); renderPanel();
     });
   });
@@ -1037,10 +1307,101 @@ function setResult(system, html, interpretation, summary) {
 }
 function elSpan(ch, el) { return '<span class="el-' + el + '">' + esc(ch) + '</span>'; }
 
+function baziAdjacentHTML(input, center) {
+  var variants = [-2, 0, 2].map(function (delta) {
+    var inp = shiftInputHours(input, delta);
+    return { delta:delta, input:inp, r:computeBaZi(inp) };
+  });
+  var caps = ['年柱','月柱','日柱','時柱'];
+  var changeNotes = caps.map(function (cap, i) {
+    var vals = variants.map(function (v) { return v.r.pillars[i] || '？？'; });
+    var same = vals[0] === vals[1] && vals[1] === vals[2];
+    return cap + '：' + (same ? '不變（' + vals[1] + '）' : '會改變（' + vals.join('／') + '）');
+  });
+  var strengthSame = variants.every(function (v) { return v.r.strength === center.strength; });
+  changeNotes.push('日主強弱：' + (strengthSame ? '不變（' + center.strength + '）'
+    : '會改變（' + variants.map(function(v){ return v.r.strength; }).join('／') + '）'));
+  return '<h3>出生時辰不確定對照（前／本／後時辰）</h3>' +
+    (input.unknownHour ? '<p class="hint">時辰不詳，以下以午時為中心僅供參考；若有大概時段，請填入約略時間再對照。</p>' : '') +
+    '<div class="table-wrap"><table><tr><th>時辰</th><th>四柱</th><th>日主</th><th>強弱</th><th>喜用傾向</th></tr>' +
+    variants.map(function (v) {
+      return '<tr' + (v.delta === 0 ? ' class="current-row"' : '') + '><td>' +
+        (v.delta === 0 ? '本時辰 ' : (v.delta < 0 ? '前一時辰 ' : '後一時辰 ')) +
+        hourBranchName(v.input.hour) + '（' + pad(v.input.hour) + ':' + pad(v.input.minute) + '）</td><td>' +
+        v.r.pillars.map(function(x){ return x || '？？'; }).join(' ') + '</td><td>' +
+        v.r.dayStem + v.r.dayEl + '</td><td>' + v.r.strength + '</td><td>' +
+        (v.r.favorable.join('、') || '—') + '</td></tr>';
+    }).join('') + '</table></div>' +
+    '<p>' + changeNotes.map(esc).join('；') + '。</p>' +
+    '<p class="hint">反推方法：若某個結論在三個時辰都不變，可靠度較高；只在單一時辰成立的結論，請對照人生實際事件再判斷時辰。</p>';
+}
+function baziZiDiffHTML(input, r) {
+  var alt = {};
+  Object.keys(input).forEach(function (k) { alt[k] = input[k]; });
+  alt.ziDayChange = input.ziDayChange === '23' ? '00' : '23';
+  var altR = computeBaZi(alt);
+  var same = altR.pillars.join(' ') === r.pillars.join(' ');
+  return '<h3>子時換日差異對照</h3><p>目前採 ' + (input.ziDayChange === '23' ? '23:00 換日' : '00:00 換日') +
+    '：' + r.pillars.map(function(x){ return x || '？？'; }).join(' ') + '；改採 ' +
+    (alt.ziDayChange === '23' ? '23:00 換日' : '00:00 換日') + '：' +
+    altR.pillars.map(function(x){ return x || '？？'; }).join(' ') + '。' +
+    (same ? '此出生時間不在 23:00–24:00，兩種規則結果不變。'
+          : '兩種規則日柱／時柱會改變，解讀時請註明採用的規則。') + '</p>';
+}
+function ziweiAdjacentHTML(input, center) {
+  function summary(r) {
+    var ming = r.palaces.filter(function(x){ return x.isMing; })[0];
+    var spouse = r.palaces.filter(function(x){ return x.name === '夫妻宮'; })[0];
+    return { ming:r.mingBranch + '（' + (ming.main.join('、') || '空宮') + '）',
+      shen:r.shenPalace, bureau:r.bureauEl + r.bureau + '局',
+      spouse:spouse.main.join('、') || '空宮' };
+  }
+  var variants = [-2, 0, 2].map(function (delta) {
+    var inp = shiftInputHours(input, delta);
+    var r = computeZiWei(inp);
+    return { delta:delta, input:inp, r:r, sum:r ? summary(r) : null };
+  });
+  if (variants.some(function(v){ return !v.r; })) return '';
+  var fields = [['ming','命宮'],['shen','身宮'],['bureau','五行局'],['spouse','夫妻宮主星']];
+  var notes = fields.map(function (f) {
+    var vals = variants.map(function (v) { return v.sum[f[0]]; });
+    var same = vals[0] === vals[1] && vals[1] === vals[2];
+    return f[1] + '：' + (same ? '不變（' + vals[1] + '）' : '會改變（' + vals.join('／') + '）');
+  });
+  return '<h3>出生時辰不確定對照（前／本／後時辰）</h3>' +
+    (input.unknownHour ? '<p class="hint">時辰不詳，以下以午時為中心僅供參考；若有大概時段，請填入約略時間再對照。</p>' : '') +
+    '<div class="table-wrap"><table><tr><th>時辰</th><th>命宮</th><th>身宮</th><th>五行局</th><th>夫妻宮主星</th></tr>' +
+    variants.map(function (v) {
+      return '<tr' + (v.delta === 0 ? ' class="current-row"' : '') + '><td>' +
+        (v.delta === 0 ? '本時辰 ' : (v.delta < 0 ? '前一時辰 ' : '後一時辰 ')) +
+        hourBranchName(v.input.hour) + '</td><td>' + esc(v.sum.ming) + '</td><td>' + esc(v.sum.shen) +
+        '</td><td>' + esc(v.sum.bureau) + '</td><td>' + esc(v.sum.spouse) + '</td></tr>';
+    }).join('') + '</table></div><p>' + notes.map(esc).join('；') + '。</p>' +
+    '<p class="hint">反推方法：三個時辰都不變的結論可靠度較高；會改變的宮位主題，請對照實際人生事件判斷時辰。</p>';
+}
+function ziweiSchoolDiffHTML(r) {
+  var schools = [['tongxing','通行版'],['feixing','飛星派'],['zhongzhou','中州派'],['qintian','欽天門・河洛']];
+  var rows = schools.map(function (sc) {
+    var table = sihuaTable(sc[0]);
+    var list = table[r.yearStem].map(function (star, i) { return star + SIHUA_NAMES[i]; });
+    var current = Object.keys(r.sihua).map(function (star) { return star + r.sihua[star]; });
+    var diff = list.filter(function (x) { return current.indexOf(x) < 0; });
+    return '<tr' + (sc[0] === r.school ? ' class="current-row"' : '') + '><td>' + sc[1] +
+      (sc[0] === r.school ? '（目前）' : '') + '</td><td>' + list.join('、') + '</td><td>' +
+      (sc[0] === r.school ? '—' : (diff.length ? '與目前不同：' + diff.join('、') : '生年四化與目前相同')) +
+      '</td></tr>';
+  }).join('');
+  var laiyin = r.palaces.filter(function(x){ return x.isLaiyin; })[0];
+  return '<h3>流派差異對照（生年干 ' + r.yearStem + '）</h3>' +
+    '<div class="table-wrap"><table><tr><th>流派</th><th>生年四化</th><th>差異</th></tr>' + rows + '</table></div>' +
+    '<p class="hint">飛星派庚干天府化科；中州派庚干太陰化科（雜曜安法差異本版未全數實作）；' +
+    '欽天門・河洛來因宮在本盤為' + (laiyin ? laiyin.name + '（' + laiyin.stem + laiyin.branch + '）' : '—') +
+    '，自化判斷為簡化版。結論不同時，先看差異落在哪個宮位再判斷。</p>';
+}
 function renderBaZi() {
   $('#panel').innerHTML = birthFormHTML('bazi', { place:true }) + resultHTML('bazi') +
     interpCardHTML('bazi') + recordsHTML('bazi');
-  bindBirthForm('bazi', function (input) {
+  bindBirthForm('bazi', function (input, solarInfo) {
     var r = computeBaZi(input);
     var caps = ['年柱','月柱','日柱','時柱'];
     var pillarsHTML = '<div class="pillars">' + r.pillars.map(function (p, i) {
@@ -1062,7 +1423,7 @@ function renderBaZi() {
       '<p class="hint">西曆 ' + input.year + '/' + pad(input.month) + '/' + pad(input.day) +
       (input.unknownHour ? '（時辰不詳）' : ' ' + pad(input.hour) + ':' + pad(input.minute)) +
       ' · 農曆 ' + esc(lunarText(r.lunar)) + ' · 年柱以立春、月柱以節氣（太陽黃經近似）為界</p>' +
-      pillarsHTML +
+      trueSolarHTML(solarInfo) + pillarsHTML +
       '<h3>五行分布</h3>' + bars +
       '<h3>日主強弱與喜忌（簡化評分）</h3><p>日主 ' + esc(r.dayStem) + esc(r.dayEl) +
       '，判定<strong>' + r.strength + '</strong>（生扶 ' + r.support + ' 分／剋洩耗 ' + r.drain + ' 分）。' +
@@ -1075,7 +1436,10 @@ function renderBaZi() {
         return '<tr><td>' + d.gz + '（' + tenGod(r.dayStem, stemOf(d.gz)) + '）</td><td>' +
           d.ageFrom + '–' + d.ageTo + ' 歲</td><td>' + d.yearFrom + '</td></tr>';
       }).join('') + '</table>' +
-      '<h3>流年</h3><p>' + r.liunian.map(function (l) { return l.year + ' ' + l.gz; }).join(' · ') + '</p></div>';
+      '<h3>流年</h3><p>' + r.liunian.map(function (l) { return l.year + ' ' + l.gz; }).join(' · ') + '</p>' +
+      baziZiDiffHTML(input, r) + baziAdjacentHTML(input, r) +
+      '<div class="row" style="margin-top:12px"><button type="button" class="btn" data-action="ics-bazi">匯出流年／流月 ICS 行事曆</button>' +
+      '<span class="hint">含前一天提醒；流年以立春約 2/4、流月以節氣約略日期起算。</span></div></div>';
     var interp = fiveDimension('八字',
       '四柱 ' + r.pillars.map(function(p){ return p || '？？'; }).join(' ') +
       '，日主' + r.dayStem + r.dayEl + '（' + r.strength + '），喜用傾向 ' + r.favorable.join('、') + '。',
@@ -1090,19 +1454,30 @@ function renderBaZi() {
           '最弱，作息上可對應補強（例如規律運動、睡眠與飲食節奏）；身體訊號以醫學檢查為準。',
         growth:'強弱判定' + r.strength + '，成長課題在於' +
           (r.strength === '偏強' ? '學會放手與授權，把能量用在輸出與創造。' :
-           r.strength === '偏弱' ? '建立支持系統與專業靠山，借力使力。' : '維持平衡並在關鍵時刻做取捨。') });
+           r.strength === '偏弱' ? '建立支持系統與專業靠山，借力使力。' : '維持平衡並在關鍵時刻做取捨。') },
+      { career:'日主' + r.dayStem + r.dayEl + '、月柱' + r.pillars[1] + '（' + tenGod(r.dayStem, stemOf(r.pillars[1])) + '）、大運' + (r.dayunForward ? '順行' : '逆行'),
+        relation:'日支' + branchOf(r.pillars[2]) + '、地支互動' + (r.interactions.join('、') || '無明顯合沖害'),
+        finance:'財星五行' + CTRL[r.dayEl] + '、喜用傾向' + (r.favorable.join('、') || '—'),
+        health:'五行分布 ' + ELEMENTS.map(function(e){ return e + Math.round(r.counts[e]/total*100) + '%'; }).join('、'),
+        growth:'日主' + r.strength + '（生扶 ' + r.support + ' 分／剋洩耗 ' + r.drain + ' 分）' });
+    state.results.baziData = { input:input, r:r };
     addRecord('bazi', (input.name || '八字') + ' ' + input.year + '/' + input.month + '/' + input.day,
       r.pillars.map(function(p){ return p || '？？'; }).join(' '), interp);
     setResult('bazi', html, interp, r.pillars.join(' '));
+  });
+  var icsBtn = $('[data-action="ics-bazi"]', $('#panel'));
+  if (icsBtn) icsBtn.addEventListener('click', function () {
+    var d = state.results.baziData;
+    if (d) downloadICS('mingpan-bazi-liunian.ics', baziFortuneEvents(d.input, d.r), '八字流年流月');
   });
   bindInterpCard('bazi'); bindRecords('bazi');
 }
 
 var SCHOOL_NAMES = { tongxing:'通行版', feixing:'飛星派', zhongzhou:'中州派', qintian:'欽天門・河洛' };
 function renderZiWei() {
-  $('#panel').innerHTML = birthFormHTML('ziwei', {}) + resultHTML('ziwei') +
-    interpCardHTML('ziwei') + recordsHTML('ziwei');
-  bindBirthForm('ziwei', function (input) {
+  $('#panel').innerHTML = birthFormHTML('ziwei', { place:true }) + resultHTML('ziwei') +
+    interpCardHTML('ziwei') + verificationStatsHTML() + recordsHTML('ziwei');
+  bindBirthForm('ziwei', function (input, solarInfo) {
     var r = computeZiWei(input);
     if (!r) { alert('農曆換算不可用，請改用支援 Intl 中國曆的現代瀏覽器。'); return; }
     // 4x4 宮位版面：巳午未申 / 辰（中）酉 / 卯（中）戌 / 寅丑子亥
@@ -1132,6 +1507,7 @@ function renderZiWei() {
       '<p class="hint">農曆 ' + esc(lunarText(r.lunar)) + ' ' + r.hourBranch + '時 · ' +
       r.bureauEl + r.bureau + '局 · 命宮在' + r.mingBranch + ' · 身宮在' + r.shenBranch +
       '（' + r.shenPalace + '）· 命主' + r.mingzhu + ' · 身主' + r.shenzhu + '</p>' +
+      trueSolarHTML(solarInfo) +
       '<div class="palace-grid">' + cells + '</div>' +
       '<div data-role="palace-detail"><p class="hint">點任一宮位看三方四正與星曜。</p></div>' +
       '<h3>生年四化</h3><p>' + Object.keys(r.sihua).map(function (s) {
@@ -1143,8 +1519,16 @@ function renderZiWei() {
       }).join(' · ') + '</p>' +
       '<h3>流年 ' + r.liunian.year + '（' + r.liunian.stem + r.liunian.branch + '）</h3><p>流年命宮在' +
       r.liunian.palace + '；流年四化：' + r.liunian.sihua.join(' · ') + '</p>' +
-      '<p class="hint">流派差異：飛星派庚干天府化科；中州派庚干太陰化科（與通行版相同，雜曜安法差異本版未全數實作）；欽天門・河洛標示來因宮，自化判斷為簡化版。閏月以本月計。</p></div>';
+      ziweiSchoolDiffHTML(r) + ziweiAdjacentHTML(input, r) +
+      '<div class="row" style="margin-top:12px"><button type="button" class="btn" data-action="ics-ziwei">匯出流年／流月 ICS 行事曆</button>' +
+      '<span class="hint">含前一天提醒；流年以農曆新年、流月以農曆初一起算，流月命宮為簡化順行。</span></div>' +
+      '<p class="hint">閏月以本月計；星曜亮度未標示。</p></div>';
     var mingPalace = r.palaces.filter(function(p){ return p.isMing; })[0];
+    function palaceMain(name) {
+      var pal = r.palaces.filter(function(x){ return x.name === name; })[0];
+      return pal ? (pal.main.join('、') || '空宮') : '—';
+    }
+    var sihuaText = Object.keys(r.sihua).map(function(st){ return st + r.sihua[st]; }).join('、');
     var interp = fiveDimension('紫微斗數',
       '命宮在' + r.mingBranch + '（' + (mingPalace.main.join('、') || '空宮') + '），' +
       r.bureauEl + r.bureau + '局，身宮在' + r.shenPalace + '，流派：' + SCHOOL_NAMES[r.school] + '。',
@@ -1152,10 +1536,16 @@ function renderZiWei() {
         relation:'夫妻宮與福德宮看關係需求與相處品質；把期待說清楚、留給彼此空間，通常比尋找「完美對象」更有效。',
         finance:'財帛宮看賺錢方式、田宅宮看累積方式；化祿所在宮位是資源流入的入口，化忌所在宮位則需要多一分紀律。',
         health:'疾厄宮提示需要留意的身體節奏，僅作作息提醒；任何不適以醫學檢查為準。',
-        growth:'身宮在' + r.shenPalace + '，是後天著力點；把力氣花在這一宮的主題上，成長感最明顯。' });
-    addRecord('ziwei', (input.name || '紫微') + ' ' + input.year + '/' + input.month + '/' + input.day,
+        growth:'身宮在' + r.shenPalace + '，是後天著力點；把力氣花在這一宮的主題上，成長感最明顯。' },
+      { career:'官祿宮主星' + palaceMain('官祿宮') + '、命宮主星' + (mingPalace.main.join('、') || '空宮'),
+        relation:'夫妻宮主星' + palaceMain('夫妻宮') + '、福德宮主星' + palaceMain('福德宮'),
+        finance:'財帛宮主星' + palaceMain('財帛宮') + '、田宅宮主星' + palaceMain('田宅宮') + '、生年四化' + sihuaText,
+        health:'疾厄宮主星' + palaceMain('疾厄宮'),
+        growth:'身宮在' + r.shenPalace + '、命主' + r.mingzhu + '、身主' + r.shenzhu + '、流派' + SCHOOL_NAMES[r.school] });
+    var rec = addRecord('ziwei', (input.name || '紫微') + ' ' + input.year + '/' + input.month + '/' + input.day,
       '命宮' + r.mingBranch + ' ' + (mingPalace.main.join('、') || '空宮') + ' ' + r.bureauEl + r.bureau + '局', interp);
-    state.results.ziweiData = r;
+    rec.school = SCHOOL_NAMES[r.school]; saveStore();
+    state.results.ziweiData = r; state.results.ziweiInput = input;
     setResult('ziwei', html, interp, mingPalace.main.join('、'));
   });
   // 宮位點擊（事件委派，renderPanel 後仍有效）
@@ -1177,6 +1567,11 @@ function renderZiWei() {
       $all('[data-palace]', $('#panel')).forEach(function (c) { c.classList.remove('selected'); });
       cell.classList.add('selected');
     });
+  });
+  var icsZBtn = $('[data-action="ics-ziwei"]', $('#panel'));
+  if (icsZBtn) icsZBtn.addEventListener('click', function () {
+    if (state.results.ziweiData) downloadICS('mingpan-ziwei-liunian.ics',
+      ziweiFortuneEvents(state.results.ziweiInput || {}, state.results.ziweiData), '紫微流年流月');
   });
   bindInterpCard('ziwei'); bindRecords('ziwei');
 }
@@ -1247,7 +1642,12 @@ function renderAstro() {
           Object.keys(r.elCounts).sort(function(a,b){ return r.elCounts[b]-r.elCounts[a]; })[0] +
           '象最強，財務決策容易帶有這種風格，重大支出前先冷卻一天。',
         health:'第六宮與月亮節奏提示作息重點；星盤僅作節奏提醒，身體狀況以醫學檢查為準。',
-        growth:'上升星座是與世界互動的門面，太陽是內在動力；兩者整合得越好，越能表裡一致地做選擇。' });
+        growth:'上升星座是與世界互動的門面，太陽是內在動力；兩者整合得越好，越能表裡一致地做選擇。' },
+      { career:'天頂' + lonText(r.mc) + '、太陽' + ZODIAC[sun.sign],
+        relation:'月亮' + ZODIAC[moon.sign] + '、金星' + ZODIAC[r.planets[3].sign],
+        finance:'元素分布 ' + Object.keys(r.elCounts).map(function(e){ return e + '象' + r.elCounts[e]; }).join('、'),
+        health:'月亮' + ZODIAC[moon.sign] + '、印度月亮宿' + r.vedic.moonNakshatra,
+        growth:'上升' + ZODIAC[signOf(r.asc)] + '、太陽' + ZODIAC[sun.sign] });
     addRecord('astro', (input.name || '星座') + ' ' + input.year + '/' + input.month + '/' + input.day,
       '太陽' + ZODIAC[sun.sign] + ' 月亮' + ZODIAC[moon.sign] + ' 上升' + ZODIAC[signOf(r.asc)], interp);
     setResult('astro', html, interp, ZODIAC[sun.sign]);
@@ -1278,7 +1678,10 @@ function renderChengGu() {
         relation:'骨重看的是承載節奏而非緣分好壞；關係品質取決於溝通與界線，這些都是可以練習的。',
         finance:'把骨重當作風險承受度的隱喻：資源累積速度因人而異，適合自己的節奏比跟別人比快慢更重要。',
         health:'承載力再強也需要保養；規律作息與運動是最划算的投資。',
-        growth:'傳統說法只是起點的描述，後天的選擇與習慣才是複利的來源。' });
+        growth:'傳統說法只是起點的描述，後天的選擇與習慣才是複利的來源。' },
+      { career:'總骨重' + r.liang + '兩' + r.qian + '錢', relation:'總骨重' + r.liang + '兩' + r.qian + '錢',
+        finance:'總骨重' + r.liang + '兩' + r.qian + '錢', health:'總骨重' + r.liang + '兩' + r.qian + '錢',
+        growth:'年／月／日／時骨重表合計' + r.totalQian + '錢' });
     addRecord('chenggu', (input.name || '稱骨') + ' ' + input.year + '/' + input.month + '/' + input.day,
       r.liang + '兩' + r.qian + '錢', interp);
     setResult('chenggu', html, interp, r.liang + '兩' + r.qian + '錢');
@@ -1309,7 +1712,12 @@ function renderQiZheng() {
         relation:'月亮與金星位置看情感需求與相處風格；仇星宮位的主題需要多一分耐心經營。',
         finance:'木星與金星宮位提示資源入口；難星主題適合用紀律與制度管理，而非硬碰硬。',
         health:'太陽與月亮的節奏提示作息；身體狀況以醫學檢查為準。',
-        growth:'七政四餘的價值在於看「時機與節奏」，把力氣花在恩用之星的主題上，事半功倍。' });
+        growth:'七政四餘的價值在於看「時機與節奏」，把力氣花在恩用之星的主題上，事半功倍。' },
+      { career:'命宮' + ZODIAC[r.mingSign] + '、命主' + r.sanzhu.mingzhu,
+        relation:'恩星' + (r.enYongChouNan.en.join('、') || '—') + '、仇星' + (r.enYongChouNan.chou.join('、') || '—'),
+        finance:'用星' + (r.enYongChouNan.yong.join('、') || '—') + '、難星' + (r.enYongChouNan.nan.join('、') || '—'),
+        health:'身主' + r.sanzhu.shenzhu + '、度主' + r.sanzhu.duzhu,
+        growth:'三主：命主' + r.sanzhu.mingzhu + '、身主' + r.sanzhu.shenzhu + '、度主' + r.sanzhu.duzhu });
     addRecord('qizheng', (input.name || '七政') + ' ' + input.year + '/' + input.month + '/' + input.day,
       '命宮' + ZODIAC[r.mingSign] + ' 命主' + r.sanzhu.mingzhu, interp);
     setResult('qizheng', html, interp, ZODIAC[r.mingSign]);
@@ -1344,7 +1752,10 @@ function renderNumerology() {
         relation:'九宮格中 2、6 的多寡提示關係中的給予與接收模式；先照顧好自己的節奏，關係自然穩定。',
         finance:'8 的能量與資源整合有關；無論盤面如何，預算與緊急預備金都是財務地基。',
         health:'個人年 ' + r.personalYear + ' 的主題可作為今年作息調整的參考；身體訊號以醫學檢查為準。',
-        growth:'缺數面向是刻意練習的清單，每年挑一個小習慣累積即可。' });
+        growth:'缺數面向是刻意練習的清單，每年挑一個小習慣累積即可。' },
+      { career:'生命路徑數' + r.lifePath, relation:'九宮格 2 出現' + r.grid[2] + '次、6 出現' + r.grid[6] + '次',
+        finance:'九宮格 8 出現' + r.grid[8] + '次', health:'個人年' + r.personalYear,
+        growth:'生命路徑數' + r.lifePath + '、個人年' + r.personalYear });
     addRecord('numerology', (input.name || '靈數') + ' ' + input.year + '/' + input.month + '/' + input.day,
       '生命路徑數 ' + r.lifePath, interp);
     setResult('numerology', html, interp, String(r.lifePath));
@@ -1382,7 +1793,12 @@ function renderHumanDesign() {
         relation:'開放中心容易放大他人的能量；覺察哪些情緒不是自己的，是關係裡的重要練習。',
         finance:'重大財務決定請依內在權威的流程走完再定案，避免在情緒或壓力高點做決定。',
         health:'已定義中心是穩定輸出的來源，開放中心需要留白與休息；身體狀況以醫學檢查為準。',
-        growth:'人類圖是實驗手冊不是標籤：用三個月實測策略與權威，記錄結果再調整。' });
+        growth:'人類圖是實驗手冊不是標籤：用三個月實測策略與權威，記錄結果再調整。' },
+      { career:'類型' + r.type + '、策略' + r.strategy,
+        relation:'已定義中心' + (r.definedCenters.join('、') || '無'),
+        finance:'內在權威' + r.authority, health:'已定義通道' +
+          (r.channels.length ? r.channels.map(function(c){ return c[0] + '-' + c[1]; }).join('、') : '無'),
+        growth:'人生角色' + r.profile + '、權威' + r.authority });
     addRecord('humandesign', (input.name || '人類圖') + ' ' + input.year + '/' + input.month + '/' + input.day,
       r.type + ' ' + r.profile, interp);
     setResult('humandesign', html, interp, r.type);
@@ -1429,6 +1845,7 @@ function renderProfiles() {
       ' <span class="badge">' + (nowY - p.year) + ' 歲</span>' +
       (profileComplete(p) ? ' <span class="badge on">資料完整</span>' : ' <span class="badge">待補資料</span>') +
       (dupKeys[[p.year,p.month,p.day,p.hour,p.minute].join('-')] > 1 ? ' <span class="badge">疑似重複</span>' : '') +
+      (p.useTrueSolar ? ' <span class="badge">真太陽時</span>' : '') +
       '</h4><div class="hint">西曆 ' + p.year + '/' + pad(p.month) + '/' + pad(p.day) +
       (p.unknownHour ? ' 時辰不詳' : ' ' + pad(p.hour) + ':' + pad(p.minute || 0)) +
       ' · 農曆 ' + esc(lunarText(lunar)) +
@@ -1516,7 +1933,7 @@ function renderProfiles() {
 function editProfile(p) {
   var isNew = !p;
   p = p || { name:'', gender:'male', year:'', month:'', day:'', hour:12, minute:0,
-    unknownHour:false, place:'', lat:'', lon:'', englishName:'', note:'' };
+    unknownHour:false, place:'', lat:'', lon:'', englishName:'', useTrueSolar:false, note:'' };
   $('#panel').innerHTML = '<div class="card"><h2>' + (isNew ? '新增' : '編輯') + '出生資料</h2>' +
     '<div class="grid grid-3">' +
     '<label>姓名／標籤<input id="ep-name" value="' + esc(p.name) + '"></label>' +
@@ -1536,6 +1953,8 @@ function editProfile(p) {
     '<label>出生地<input id="ep-place" value="' + esc(p.place || '') + '"></label>' +
     '<label>緯度<input id="ep-lat" type="number" step="any" value="' + esc(p.lat == null ? '' : p.lat) + '"></label>' +
     '<label>經度<input id="ep-lon" type="number" step="any" value="' + esc(p.lon == null ? '' : p.lon) + '"></label>' +
+    '<label>真太陽時校正<select id="ep-truesolar"><option value=""' + (!p.useTrueSolar?' selected':'') + '>關閉</option>' +
+    '<option value="1"' + (p.useTrueSolar?' selected':'') + '>開啟（八字／紫微排盤時依經度校正）</option></select></label>' +
     '<label>備註<input id="ep-note" value="' + esc(p.note || '') + '"></label>' +
     '</div><p class="warn" id="ep-error"></p><div class="row">' +
     '<button type="button" class="btn btn-primary" id="ep-save">儲存</button>' +
@@ -1558,7 +1977,7 @@ function editProfile(p) {
       unknownHour: !!$('#ep-unknown').value, place: $('#ep-place').value.trim(),
       lat: $('#ep-lat').value === '' ? null : Number($('#ep-lat').value),
       lon: $('#ep-lon').value === '' ? null : Number($('#ep-lon').value),
-      note: $('#ep-note').value.trim() };
+      useTrueSolar: !!$('#ep-truesolar').value, note: $('#ep-note').value.trim() };
     if (isNew) {
       data.id = uid(); data.createdAt = new Date().toISOString();
       store.profiles.unshift(data);
@@ -1604,7 +2023,7 @@ function importJSON(event) {
         store.analyses.forEach(function (a) { haveA[a.id] = true; });
         data.analyses.forEach(function (a) { if (a && a.id && !haveA[a.id]) store.analyses.push(a); });
       }
-      saveStore(); renderProfiles(); alert('匯入完成。');
+      normalizeStore(); saveStore(); renderProfiles(); alert('匯入完成。');
     } catch (e) { alert('匯入失敗：檔案格式不正確。'); }
   };
   reader.readAsText(file);
@@ -1614,11 +2033,13 @@ function importJSON(event) {
 function profileToInput(p) {
   return { year:p.year, month:p.month, day:p.day, hour:p.hour, minute:p.minute || 0,
     unknownHour:!!p.unknownHour, gender:p.gender, ziDayChange:'23', school:'tongxing',
-    place:p.place || '', lat:p.lat, lon:p.lon, englishName:p.englishName || '', name:p.name || '' };
+    place:p.place || '', lat:p.lat, lon:p.lon, englishName:p.englishName || '', name:p.name || '',
+    useTrueSolar: !!p.useTrueSolar };
 }
 function crossSystemSummary(p) {
   var input = profileToInput(p);
-  var bazi = computeBaZi(input), ziwei = computeZiWei(input), astro = computeAstro(input);
+  var corrected = applyTrueSolar(input).input;
+  var bazi = computeBaZi(corrected), ziwei = computeZiWei(corrected), astro = computeAstro(input);
   var chenggu = computeChengGu(input), num = computeNumerology(input), hd = computeHumanDesign(input);
   var ming = ziwei ? ziwei.palaces.filter(function(x){ return x.isMing; })[0] : null;
   var spouse = ziwei ? ziwei.palaces.filter(function(x){ return x.name === '夫妻宮'; })[0] : null;
@@ -1636,6 +2057,63 @@ function crossSystemSummary(p) {
       ['人類圖', hd.type + '，人生角色 ' + hd.profile + '，' + hd.authority]
     ],
     mingMain: ming ? ming.main : [], spouseMain: spouse ? spouse.main : [] };
+}
+function personYearFortune(profile, year) {
+  var input = applyTrueSolar(profileToInput(profile)).input;
+  var bazi = computeBaZi(input), ziwei = computeZiWei(input);
+  var age = year - profile.year;
+  var dayun = bazi.dayun.filter(function (d) { return age >= d.ageFrom && age <= d.ageTo; })[0] || null;
+  var daxian = ziwei ? ziwei.daxian.filter(function (d) { return age >= d.ageFrom && age <= d.ageTo; })[0] : null;
+  var liunianGz = gz(mod(year - 4, 60));
+  var liunianPalace = ziwei ? ziwei.palaces[mod(year - 4, 12)].name : '—';
+  var transition = bazi.dayun.some(function (d) { return d.yearFrom === year; }) ||
+    (ziwei && ziwei.daxian.some(function (d) { return profile.year + d.ageFrom === year; }));
+  return { age:age, dayun:dayun ? dayun.gz : '—', daxian:daxian ? daxian.palace : '—',
+    liunian:liunianGz, liunianGod:tenGod(bazi.dayStem, stemOf(liunianGz)),
+    liunianPalace:liunianPalace, transition:transition };
+}
+function fortuneTimeline(a, b, years) {
+  var startYear = new Date().getFullYear();
+  var rows = [];
+  for (var i = 0; i < years; i++) {
+    var year = startYear + i;
+    var fa = personYearFortune(a, year), fb = personYearFortune(b, year);
+    var branchA = branchOf(fa.liunian), branchB = branchOf(fb.liunian);
+    var pair = branchA + branchB, pairR = branchB + branchA;
+    var rhythm, reason;
+    if (fa.transition || fb.transition) {
+      rhythm = '需互相配合';
+      reason = (fa.transition && fb.transition ? '兩人同年換運' :
+        (fa.transition ? a.name : b.name) + '換大運／大限') + '，節奏轉換期多留緩衝';
+    } else if (LIUHE[pair] || LIUHE[pairR]) {
+      rhythm = '節奏相合'; reason = '流年地支' + pair + '六合（簡化指標）';
+    } else if (CHONG.indexOf(pair) >= 0 || CHONG.indexOf(pairR) >= 0 ||
+               HAI.indexOf(pair) >= 0 || HAI.indexOf(pairR) >= 0) {
+      rhythm = '需互相配合'; reason = '流年地支' + pair + '有沖害（簡化指標），重要決定先溝通';
+    } else {
+      rhythm = '平穩配合'; reason = '無換運、流年地支無合沖害（簡化指標）';
+    }
+    rows.push({ year:year, a:fa, b:fb, rhythm:rhythm, reason:reason });
+  }
+  return rows;
+}
+function fortuneTimelineHTML(a, b, years) {
+  var rows = fortuneTimeline(a, b, years);
+  return '<h3>合盤運勢時間軸（未來 ' + years + ' 年）</h3>' +
+    '<p class="hint">節奏標示為簡化指標：換大運／大限之年與流年地支沖害標「需互相配合」，六合標「節奏相合」；是安排溝通與緩衝的提醒，不是關係判決。</p>' +
+    '<div class="table-wrap"><table><tr><th>年份</th><th>' + esc(a.name) + '</th><th>' + esc(b.name) +
+    '</th><th>節奏</th></tr>' +
+    rows.map(function (row) {
+      function cell(f) {
+        return '大運' + f.dayun + ' · 大限' + f.daxian + '<br>流年' + f.liunian +
+          '（' + f.liunianGod + '）· 流年命宮' + f.liunianPalace;
+      }
+      return '<tr><td>' + row.year + '</td><td>' + cell(row.a) + '</td><td>' + cell(row.b) +
+        '</td><td><span class="badge' + (row.rhythm === '節奏相合' ? ' on' : '') + '">' + row.rhythm +
+        '</span><div class="hint">' + esc(row.reason) + '</div></td></tr>';
+    }).join('') + '</table></div>' +
+    '<div class="row" style="margin-top:10px"><button type="button" class="btn" data-action="ics-compare">匯出時間軸 ICS 行事曆</button>' +
+    '<span class="hint">每年 1 月 1 日一筆，含前一天提醒。</span></div>';
 }
 function renderCompare() {
   var c = state.compare;
@@ -1665,7 +2143,10 @@ function renderCompare() {
       ['伴侶','家人','朋友','同事／合作夥伴'].map(function (r) {
         return '<option' + (c.relation === r ? ' selected' : '') + '>' + r + '</option>';
       }).join('') + '</select></label></div>' +
-    '<div class="row" style="margin-top:12px"><button type="button" class="btn btn-primary" data-action="cmp-pair-run">合盤分析</button></div>' +
+    '<div class="row" style="margin-top:12px"><label>時間軸年數<select id="cmp-years">' +
+    '<option value="5"' + (c.timelineYears === 5 ? ' selected' : '') + '>未來 5 年</option>' +
+    '<option value="10"' + (c.timelineYears === 10 ? ' selected' : '') + '>未來 10 年</option></select></label>' +
+    '<button type="button" class="btn btn-primary" data-action="cmp-pair-run">合盤分析</button></div>' +
     '<div data-role="cmp-pair-result">' + (state.results.comparePair || '') + '</div></div>' +
     '<div class="card"><h2>已儲存分析（' + store.analyses.length + '）</h2>' +
     (analyses ? '<div class="grid">' + analyses + '</div>' : '<p class="hint">尚無分析紀錄。</p>') + '</div>';
@@ -1686,6 +2167,7 @@ function renderCompare() {
     if (!a || !b) { alert('請選擇兩位出生資料。'); return; }
     if (a.id === b.id) { alert('請選擇兩位不同的人。'); return; }
     c.aId = a.id; c.bId = b.id; c.relation = $('#cmp-relation').value;
+    c.timelineYears = Number($('#cmp-years').value) || 10;
     var sa = crossSystemSummary(a), sb = crossSystemSummary(b);
     var godAB = tenGod(sa.bazi.dayStem, sb.bazi.dayStem);
     var godBA = tenGod(sb.bazi.dayStem, sa.bazi.dayStem);
@@ -1711,14 +2193,34 @@ function renderCompare() {
         relation:'夫妻宮與月亮星座看情感需求；把需求與界線說清楚，是所有關係類型共通的地基。',
         finance:'五行互補提示資源運用風格不同；共同財務先訂規則（預算、帳戶、決策門檻），再談金額。',
         health:'作息節奏不同時，互相配合的關鍵是固定共同時間，而非要求對方完全同步。',
-        growth:'合盤看的是互動模式不是分數；把差異當分工資訊，關係就能從「磨合」變成「互補」。' });
+        growth:'合盤看的是互動模式不是分數；把差異當分工資訊，關係就能從「磨合」變成「互補」。' },
+      { career:'日主十神 ' + godAB + '／' + godBA,
+        relation:'夫妻宮主星 ' + (sa.spouseMain.join('、') || '空宮') + '／' + (sb.spouseMain.join('、') || '空宮'),
+        finance:'五行較弱 ' + weakA + '／' + weakB,
+        health:'人類圖類型 ' + sa.hd.type + '／' + sb.hd.type,
+        growth:'命宮主星 ' + (sa.mingMain.join('、') || '空宮') + '／' + (sb.mingMain.join('、') || '空宮') });
     var title = a.name + ' × ' + b.name + '（' + c.relation + '）';
     store.analyses.unshift({ id: uid(), title: title, text: text, createdAt: new Date().toISOString() });
     saveStore();
+    state.results.comparePairData = { a:a, b:b, relation:c.relation, years:c.timelineYears };
     state.results.comparePair = '<h3>' + esc(title) + ' 重點</h3><ul>' +
       highlights.map(function (h) { return '<li>' + esc(h) + '</li>'; }).join('') + '</ul>' +
+      fortuneTimelineHTML(a, b, c.timelineYears) +
       '<div class="interp">' + esc(text) + '</div><p class="hint">分析已自動存到下方「已儲存分析」。</p>';
     renderCompare();
+  });
+  var cmpIcsBtn = $('[data-action="ics-compare"]', panel);
+  if (cmpIcsBtn) cmpIcsBtn.addEventListener('click', function () {
+    var d = state.results.comparePairData;
+    if (!d) return;
+    var events = fortuneTimeline(d.a, d.b, d.years).map(function (row) {
+      return { uid:'compare-' + row.year, year:row.year, month:1, day:1,
+        summary:'合盤運勢 ' + row.year + ' ' + d.a.name + ' × ' + d.b.name + '（' + row.rhythm + '）',
+        description:d.a.name + '：大運' + row.a.dayun + '、大限' + row.a.daxian + '、流年' + row.a.liunian +
+          '；' + d.b.name + '：大運' + row.b.dayun + '、大限' + row.b.daxian + '、流年' + row.b.liunian +
+          '。' + row.reason + '。節奏提醒，不是判決。' };
+    });
+    downloadICS('mingpan-compare-timeline.ics', events, '合盤運勢時間軸');
   });
   $all('[data-action="copy-analysis"]', panel).forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -1827,6 +2329,9 @@ if (hasDOM) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { solarToLunar, lunarToSolar, computeBaZi, computeZiWei, computeAstro,
     computeChengGu, computeQiZheng, computeNumerology, computeHumanDesign, tenGod,
-    dayPillarIndex, gz, hdGateLine, planetPositions, ascendantMC };
+    dayPillarIndex, gz, hdGateLine, planetPositions, ascendantMC,
+    equationOfTimeMinutes, trueSolarCorrection, applyTrueSolar, buildICS,
+    baziFortuneEvents, ziweiFortuneEvents, verificationStats, fortuneTimeline,
+    fiveDimension, shiftInputHours };
 }
 })();
