@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>命盤 · 開源版</title>
+<meta name="description" content="八字、紫微斗數、星座、稱骨論命、七政四餘、生命靈數、人類圖、比對合盤。資料只存在你的瀏覽器。">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="app-header">
+  <div>
+    <h1>命盤</h1>
+    <p class="subtitle">開源版 · 資料只存在你的瀏覽器，不上傳伺服器</p>
+  </div>
+  <button type="button" id="ai-settings-btn" class="btn btn-ghost">AI 解盤設定</button>
+</header>
+
+<nav class="tabs" id="tabs" aria-label="命理系統"></nav>
+
+<main id="main">
+  <section id="panel" class="panel" aria-live="polite"></section>
+</main>
+
+<footer class="app-footer">
+  <p>本工具為傳統文化與自我探索用途，解讀採去宿命化寫法：命盤像出廠設定與天氣預報，不是判決。重要醫療、法律、財務決定請諮詢專業人士。</p>
+  <p>天文位置、節氣與部分曆法換算為低精度近似，邊界時刻附近可能差一個時辰或一宮，詳見 README「計算方法與限制」。</p>
+</footer>
+
+<dialog id="ai-dialog">
+  <form method="dialog" id="ai-form">
+    <h2>AI 解盤設定（選用）</h2>
+    <p class="hint">不設定也能用內建範本解讀。若要使用 AI，請填你自己的 OpenAI 相容 API。金鑰只存在本分頁的 sessionStorage，關閉分頁即清除；<strong>切勿把金鑰寫進原始碼或提交到 GitHub</strong>。送出解盤時，命盤摘要會傳到你填的 API 端點。</p>
+    <label>API 端點（例如 https://api.openai.com/v1）
+      <input type="url" id="ai-endpoint" placeholder="https://api.openai.com/v1" autocomplete="off">
+    </label>
+    <label>模型名稱
+      <input type="text" id="ai-model" placeholder="gpt-4o-mini" autocomplete="off">
+    </label>
+    <label>API 金鑰（只存 sessionStorage）
+      <input type="password" id="ai-key" placeholder="貼上你自己的金鑰" autocomplete="off">
+    </label>
+    <div class="row">
+      <button type="submit" class="btn btn-primary" id="ai-save">儲存</button>
+      <button type="button" class="btn" id="ai-clear">清除金鑰</button>
+      <button type="button" class="btn btn-ghost" id="ai-close">關閉</button>
+    </div>
+    <p class="hint" id="ai-status"></p>
+  </form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
